@@ -15,6 +15,20 @@ interface Block {
   verificationStart?: string
 }
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+const ascii = (text: string) => text.replace(/[A-Z]/g, (value) => value.toLowerCase())
+type Span = { start: number; end: number; from: TerminalSourcePoint; to: TerminalSourcePoint }
+/** Coordinates are a payload budget; spend them on the cells a query can actually reach. */
+const withinBudget = (spans: Span[], budget: number, keep: (span: Span) => boolean): Span[] => {
+  const kept: Span[] = []
+  let bytes = 0
+  for (const span of spans) {
+    if (!keep(span)) continue
+    bytes += size(span)
+    if (bytes > budget) break
+    kept.push(span)
+  }
+  return kept
+}
 const metadata = (value: string | undefined): string | null =>
   value !== undefined && Buffer.byteLength(value) <= 8192 && size(value) <= 8192 ? value : null
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -199,7 +213,7 @@ export class TerminalBlockIndex {
     }
   }
 
-  read(blockId: string, part: 'command' | 'output' | 'block', exact?: number): TerminalBlockRead {
+  read(blockId: string, part: 'command' | 'output' | 'block', exact?: number, needle?: string): TerminalBlockRead {
     const summary = this.summaries().find((block) => block.id === blockId)
     if (!summary) return { kind: 'unavailable' }
     if (exact !== undefined && exact !== summary.contentRevision) return { kind: 'stale' }
@@ -228,10 +242,9 @@ export class TerminalBlockIndex {
       text = this.format(start, end, 40 * 1024, endInclusive) ?? ''
     }
     if (!summary.prompt && !partial.includes('history')) partial.push('history')
-    const mapping: Extract<TerminalBlockRead, { kind: 'content' }>['mapping'] = []
+    let mapping: Extract<TerminalBlockRead, { kind: 'content' }>['mapping'] = []
     const output = text
-    let mapped = '',
-      mappingBytes = 0
+    let mapped = ''
     try {
       const cols = this.core.dimensions().cols
       const lastCell = this.lastCell(end, endInclusive)
@@ -255,16 +268,12 @@ export class TerminalBlockIndex {
               from: { x: first + x, y },
               to: { x: Math.min(cols - 1, first + x + Number(cell.wide === 1 || cells[x + 1]?.wide === 2)), y }
             }
-            if (mappingBytes + size(span) < 8192) {
-              lineMapping.push(span)
-              mappingBytes += size(span)
-            }
+            lineMapping.push(span)
             line += value
           }
           line = line.trimEnd()
           for (const span of lineMapping) {
             if (span.end <= mapped.length + line.length) mapping.push(span)
-            else mappingBytes -= size(span)
           }
           mapped += line
           if (!row.wrapsToNext && y < lastCell.y) mapped += '\n'
@@ -276,12 +285,17 @@ export class TerminalBlockIndex {
     } finally {
       this.core.scrollToBottom()
     }
-    if (mapped !== output) mapping.length = 0
     const prefixFor = () =>
       part === 'block'
         ? `${JSON.stringify({ cwd: summary.cwd, status: summary.status, exitCode: summary.exitCode, commandAvailable: summary.command !== null, partial })}\n${summary.command ?? ''}\n`
         : ''
     let prefix = prefixFor()
+    if (mapped !== output) mapping = []
+    else if (needle) {
+      // A query only needs the cells its matches touch, so the payload room goes to them.
+      const room = 60 * 1024 - Buffer.byteLength(prefix + output) - 2048
+      mapping = withinBudget(mapping, Math.max(8192, room), this.reachable(output, needle))
+    } else mapping = withinBudget(mapping, 8192, () => true)
     for (const span of mapping) {
       span.start += prefix.length
       span.end += prefix.length
@@ -311,8 +325,8 @@ export class TerminalBlockIndex {
     return result
   }
 
-  searchSnapshot(blockId: string): TerminalBlockRead {
-    const read = this.read(blockId, 'output')
+  searchSnapshot(blockId: string, needle?: string): TerminalBlockRead {
+    const read = this.read(blockId, 'output', undefined, needle)
     if (read.kind !== 'content') return read
     read.partial = read.partial.filter((reason) => reason !== 'metadata')
     const { prompt, output } = read.block
@@ -323,9 +337,8 @@ export class TerminalBlockIndex {
       return read
     }
     let command = '',
-      bytes = 0,
-      mappingBytes = 0
-    const mapping: typeof read.mapping = []
+      bytes = 0
+    const spans: typeof read.mapping = []
     try {
       for (let y = prompt.y; y <= output.y;) {
         const rows = this.core.sourceInputRows(y, Math.min(128, output.y - y + 1))
@@ -345,10 +358,7 @@ export class TerminalBlockIndex {
               from: { x, y },
               to: { x: Math.min(cols - 1, x + Number(cell.wide === 1 || row.cells[x + 1]?.wide === 2)), y }
             }
-            if (mappingBytes + size(span) < 8192) {
-              mapping.push(span)
-              mappingBytes += size(span)
-            }
+            spans.push(span)
             command += value
           }
           if (bytes > 8192) break
@@ -367,6 +377,7 @@ export class TerminalBlockIndex {
     if (!command) read.partial.push('metadata')
     if (!command) return read
     const prefix = `${command}\n`
+    const mapping = withinBudget(spans, 8192, needle ? this.reachable(command, needle) : () => true)
     return {
       ...read,
       text: prefix + read.text,
@@ -380,6 +391,17 @@ export class TerminalBlockIndex {
   command(id: string, revision: number): string | null {
     const block = this.blocks.find((value) => value.summary.id === id)?.summary
     return block?.contentRevision === revision && block.status === 'completed' ? block.command : null
+  }
+
+  private reachable(text: string, needle: string): (span: Span) => boolean {
+    const find = ascii(needle)
+    if (!find) return () => true
+    const haystack = ascii(text)
+    const covered = new Uint32Array(text.length + 1)
+    for (let at = haystack.indexOf(find); at !== -1; at = haystack.indexOf(find, at + find.length))
+      covered.fill(1, at + 1, at + find.length + 1)
+    for (let index = 1; index < covered.length; index++) covered[index] += covered[index - 1]
+    return (span) => covered[span.end] - covered[span.start] > 0
   }
 
   private isCursorEndInclusive(block: Block): boolean {
