@@ -115,7 +115,15 @@ function ResourcePreview({ serverId, uri }: PreviewProps) {
         <Spinner text={t('common.loading')} />
       ) : (
         <>
-          {failed ? <Alert type="warning" message={t('settings.mcp.resources.refreshFailed')} /> : null}
+          {failed ? (
+            <Alert
+              type="warning"
+              // A binary preview renders no content, so claiming the last loaded content is shown would be false.
+              message={t(
+                preview.isBinary ? 'settings.mcp.resources.refreshFailedBinary' : 'settings.mcp.resources.refreshFailed'
+              )}
+            />
+          ) : null}
           {preview.isBinary ? (
             <p>{t('settings.mcp.resources.blobInvisible')}</p>
           ) : (
