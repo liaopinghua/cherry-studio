@@ -18,16 +18,19 @@ const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 const ascii = (text: string) => text.replace(/[A-Z]/g, (value) => value.toLowerCase())
 type Span = { start: number; end: number; from: TerminalSourcePoint; to: TerminalSourcePoint }
 /** Coordinates are a payload budget; spend them on the cells a query can actually reach. */
-const withinBudget = (spans: Span[], budget: number, keep: (span: Span) => boolean): Span[] => {
+const spender = (budget: number, keep: (span: Span) => boolean) => {
   const kept: Span[] = []
   let bytes = 0
-  for (const span of spans) {
-    if (!keep(span)) continue
-    bytes += size(span)
-    if (bytes > budget) break
-    kept.push(span)
+  let full = false
+  return {
+    kept,
+    push(span: Span) {
+      if (full || !keep(span)) return
+      bytes += size(span)
+      if (bytes > budget) full = true
+      else kept.push(span)
+    }
   }
-  return kept
 }
 const metadata = (value: string | undefined): string | null =>
   value !== undefined && Buffer.byteLength(value) <= 8192 && size(value) <= 8192 ? value : null
@@ -213,7 +216,14 @@ export class TerminalBlockIndex {
     }
   }
 
-  read(blockId: string, part: 'command' | 'output' | 'block', exact?: number, needle?: string): TerminalBlockRead {
+  /** `before` is the text that precedes `part` in the caller's snapshot; it only widens the coverage. */
+  read(
+    blockId: string,
+    part: 'command' | 'output' | 'block',
+    exact?: number,
+    needle?: string,
+    before = ''
+  ): TerminalBlockRead {
     const summary = this.summaries().find((block) => block.id === blockId)
     if (!summary) return { kind: 'unavailable' }
     if (exact !== undefined && exact !== summary.contentRevision) return { kind: 'stale' }
@@ -242,9 +252,16 @@ export class TerminalBlockIndex {
       text = this.format(start, end, 40 * 1024, endInclusive) ?? ''
     }
     if (!summary.prompt && !partial.includes('history')) partial.push('history')
-    let mapping: Extract<TerminalBlockRead, { kind: 'content' }>['mapping'] = []
+    const prefixFor = () =>
+      part === 'block'
+        ? `${JSON.stringify({ cwd: summary.cwd, status: summary.status, exitCode: summary.exitCode, commandAvailable: summary.command !== null, partial })}\n${summary.command ?? ''}\n`
+        : ''
     const output = text
     let mapped = ''
+    let prefix = prefixFor()
+    // A query only needs the cells its matches touch, so the payload room goes to them.
+    const budget = needle ? Math.max(8192, 60 * 1024 - Buffer.byteLength(prefix + output) - 2048) : 8192
+    const spend = spender(budget, needle ? this.reachable(before + output, needle, before.length) : () => true)
     try {
       const cols = this.core.dimensions().cols
       const lastCell = this.lastCell(end, endInclusive)
@@ -257,7 +274,7 @@ export class TerminalBlockIndex {
           const last = y === lastCell.y ? lastCell.x + 1 : cols
           const cells = row.cells.slice(first, last)
           let line = ''
-          const lineMapping: typeof mapping = []
+          const lineMapping: Span[] = []
           for (let x = 0; x < cells.length; x++) {
             const cell = cells[x]
             if (cell.wide === 2 || cell.wide === 3) continue
@@ -273,7 +290,7 @@ export class TerminalBlockIndex {
           }
           line = line.trimEnd()
           for (const span of lineMapping) {
-            if (span.end <= mapped.length + line.length) mapping.push(span)
+            if (span.end <= mapped.length + line.length) spend.push(span)
           }
           mapped += line
           if (!row.wrapsToNext && y < lastCell.y) mapped += '\n'
@@ -285,17 +302,8 @@ export class TerminalBlockIndex {
     } finally {
       this.core.scrollToBottom()
     }
-    const prefixFor = () =>
-      part === 'block'
-        ? `${JSON.stringify({ cwd: summary.cwd, status: summary.status, exitCode: summary.exitCode, commandAvailable: summary.command !== null, partial })}\n${summary.command ?? ''}\n`
-        : ''
-    let prefix = prefixFor()
-    if (mapped !== output) mapping = []
-    else if (needle) {
-      // A query only needs the cells its matches touch, so the payload room goes to them.
-      const room = 60 * 1024 - Buffer.byteLength(prefix + output) - 2048
-      mapping = withinBudget(mapping, Math.max(8192, room), this.reachable(output, needle))
-    } else mapping = withinBudget(mapping, 8192, () => true)
+    if (mapped !== output) spend.kept.length = 0
+    const mapping = spend.kept
     for (const span of mapping) {
       span.start += prefix.length
       span.end += prefix.length
@@ -326,19 +334,47 @@ export class TerminalBlockIndex {
   }
 
   searchSnapshot(blockId: string, needle?: string): TerminalBlockRead {
-    const read = this.read(blockId, 'output', undefined, needle)
+    // The command text comes first so a query can reach across the command and output boundary.
+    const summary = this.summaries().find((block) => block.id === blockId)
+    const prompt = summary?.prompt
+    const output = summary?.output
+    const readable = !!summary?.end && (summary.status === 'running' || summary.reliable)
+    const oversized = !!prompt && !!output && (output.y - prompt.y + 1) * this.core.dimensions().cols > 64 * 1024
+    const input = readable && prompt && output && !oversized ? this.inputText(prompt, output) : null
+    const read = this.read(blockId, 'output', undefined, needle, input?.command ? `${input.command}\n` : '')
     if (read.kind !== 'content') return read
     read.partial = read.partial.filter((reason) => reason !== 'metadata')
-    const { prompt, output } = read.block
-    if (!prompt || !output) return read
-    const cols = this.core.dimensions().cols
-    if ((output.y - prompt.y + 1) * cols > 64 * 1024) {
+    if (oversized) {
       if (!read.partial.includes('size')) read.partial.push('size')
       return read
     }
+    if (!input) return read
+    if (input.bytes > 8192 && !read.partial.includes('size')) read.partial.push('size')
+    if (!input.command) {
+      read.partial.push('metadata')
+      return read
+    }
+    const prefix = `${input.command}\n`
+    const spend = spender(8192, needle ? this.reachable(prefix + read.text, needle) : () => true)
+    for (const span of input.spans) spend.push(span)
+    return {
+      ...read,
+      text: prefix + read.text,
+      mapping: [
+        ...spend.kept,
+        ...read.mapping.map((span) => ({ ...span, start: span.start + prefix.length, end: span.end + prefix.length }))
+      ]
+    }
+  }
+
+  private inputText(
+    prompt: TerminalSourcePoint,
+    output: TerminalSourcePoint
+  ): { command: string; spans: Span[]; bytes: number } {
+    const cols = this.core.dimensions().cols
     let command = '',
       bytes = 0
-    const spans: typeof read.mapping = []
+    const spans: Span[] = []
     try {
       for (let y = prompt.y; y <= output.y;) {
         const rows = this.core.sourceInputRows(y, Math.min(128, output.y - y + 1))
@@ -373,19 +409,7 @@ export class TerminalBlockIndex {
     } finally {
       this.core.scrollToBottom()
     }
-    if (bytes > 8192 && !read.partial.includes('size')) read.partial.push('size')
-    if (!command) read.partial.push('metadata')
-    if (!command) return read
-    const prefix = `${command}\n`
-    const mapping = withinBudget(spans, 8192, needle ? this.reachable(command, needle) : () => true)
-    return {
-      ...read,
-      text: prefix + read.text,
-      mapping: [
-        ...mapping,
-        ...read.mapping.map((span) => ({ ...span, start: span.start + prefix.length, end: span.end + prefix.length }))
-      ]
-    }
+    return { command, spans, bytes }
   }
 
   command(id: string, revision: number): string | null {
@@ -393,7 +417,8 @@ export class TerminalBlockIndex {
     return block?.contentRevision === revision && block.status === 'completed' ? block.command : null
   }
 
-  private reachable(text: string, needle: string): (span: Span) => boolean {
+  /** Spans are offsets into `text` shifted by `offset`; `offset` must be a prefix of `text`. */
+  private reachable(text: string, needle: string, offset = 0): (span: Span) => boolean {
     const find = ascii(needle)
     if (!find) return () => true
     const haystack = ascii(text)
@@ -401,7 +426,7 @@ export class TerminalBlockIndex {
     for (let at = haystack.indexOf(find); at !== -1; at = haystack.indexOf(find, at + find.length))
       covered.fill(1, at + 1, at + find.length + 1)
     for (let index = 1; index < covered.length; index++) covered[index] += covered[index - 1]
-    return (span) => covered[span.end] - covered[span.start] > 0
+    return (span) => covered[span.end + offset] - covered[span.start + offset] > 0
   }
 
   private isCursorEndInclusive(block: Block): boolean {
