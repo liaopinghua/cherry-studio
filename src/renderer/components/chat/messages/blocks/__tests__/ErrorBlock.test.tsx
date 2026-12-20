@@ -84,15 +84,21 @@ vi.mock('react-i18next', () => ({
   }: {
     i18nKey: string
     values?: Record<string, string>
-    components?: Record<string, React.ReactElement>
-  }) => (
-    <>
-      {i18nKey}
-      {components?.provider &&
-        // eslint-disable-next-line @eslint-react/no-clone-element -- mock reproduces Trans tag interpolation
-        React.cloneElement(components.provider, undefined, values?.provider)}
-    </>
-  ),
+    components?: Record<string, React.ReactElement<{ children?: React.ReactNode }>>
+  }) => {
+    const provider = components?.provider
+    // Mirrors react-i18next: a component that carries its own children keeps them, otherwise the
+    // <provider> content is the interpolated value. Markup parsing is covered by the real-<Trans> suite.
+    const label = provider?.props.children ?? values?.provider
+    return (
+      <>
+        {i18nKey}
+        {provider &&
+          // eslint-disable-next-line @eslint-react/no-clone-element -- mock reproduces Trans tag interpolation
+          React.cloneElement(provider, undefined, label)}
+      </>
+    )
+  },
   useTranslation: () => ({
     t: (key: string, options?: Record<string, string>) => {
       let translation = mocks.translations.get(key) ?? key
@@ -1941,6 +1947,36 @@ required service tier.`
       )
 
       expect(screen.getByRole('button', { name: providerId })).toBeVisible()
+    })
+
+    it('falls back to the provider ID after the provider is deleted in settings', () => {
+      mocks.actions = { navigateToRoute: vi.fn(), navigateErrorTarget: vi.fn() }
+      mocks.i18nKeys.add('error.missing_finish_reason')
+      mocks.translations = new Map(Object.entries(enUS))
+      const providerId = 'mcv-backup-deleted'
+      // Deleting the provider revalidates its entity read into a 404 while SWR keeps the
+      // previously loaded row, so both the stale data and the error are present.
+      MockUseDataApiUtils.mockQueryResult('/providers/:providerId', {
+        data: { id: providerId, name: 'MCV Backup QA' } as unknown as Provider,
+        error: DataApiErrorFactory.notFound('Provider', providerId)
+      })
+
+      render(
+        <ErrorBlock
+          partId="part-1"
+          error={{
+            name: 'MissingFinishReasonError',
+            message: 'Incomplete',
+            stack: null,
+            i18nKey: 'missing_finish_reason',
+            providerId
+          }}
+          message={message}
+        />
+      )
+
+      expect(screen.getByRole('button', { name: providerId })).toBeVisible()
+      expect(screen.queryByText('MCV Backup QA')).not.toBeInTheDocument()
     })
   })
 

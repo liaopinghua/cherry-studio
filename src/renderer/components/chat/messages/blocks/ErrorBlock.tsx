@@ -103,10 +103,14 @@ const ErrorMessage: React.FC<{
     }
 
     if (providerId && (error?.providerId || t(i18nKey).includes('<provider>'))) {
+      const providerLabel = providerDisplayName || t(getProviderLabelKey(providerId))
+      // Trans parses interpolated text as markup, so a name like `Backup <strong>QA</strong>` would
+      // render as elements. An empty value plus element children keeps the configured name literal.
+      const providerLabelNode = <React.Fragment key="provider-name">{providerLabel}</React.Fragment>
       return (
         <Trans
           i18nKey={i18nKey}
-          values={{ provider: providerDisplayName || t(getProviderLabelKey(providerId)) }}
+          values={{ provider: '' }}
           components={{
             provider:
               navigateToRoute && !isManagedCherryProviderId(providerId) ? (
@@ -116,10 +120,11 @@ const ErrorMessage: React.FC<{
                   onClick={(event) => {
                     event.stopPropagation()
                     void navigateToRoute({ path: '/settings/provider', query: { id: providerId } })
-                  }}
-                />
+                  }}>
+                  {[providerLabelNode]}
+                </button>
               ) : (
-                <span />
+                <span>{[providerLabelNode]}</span>
               )
           }}
         />
